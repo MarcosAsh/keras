@@ -1,4 +1,7 @@
+from unittest import mock
+
 import numpy as np
+from absl.testing import parameterized
 
 from keras.src import backend
 from keras.src import layers
@@ -88,6 +91,50 @@ class RandomCropTest(testing.TestCase):
             supports_masking=False,
             run_training_check=False,
         )
+
+    @parameterized.named_parameters(
+        ("channels_last", "channels_last", False),
+        ("channels_last_batched", "channels_last", True),
+        ("channels_first", "channels_first", False),
+        ("channels_first_batched", "channels_first", True),
+    )
+    def test_tensor_offsets(self, data_format, batched):
+        shape = (16, 12, 3) if data_format == "channels_last" else (3, 16, 12)
+        if batched:
+            shape = (2,) + shape
+        images = np.random.default_rng(0).random(shape).astype("float32")
+        layer = layers.RandomCrop(8, 6, data_format=data_format)
+
+        def crop(images, h_start, w_start):
+            return layer.transform_images(images, (h_start, w_start))
+
+        if backend.backend() == "jax":
+            import jax
+
+            # Traced offsets, as when the layer runs in a jitted function.
+            crop = jax.jit(crop)
+
+        output = crop(
+            backend.ops.convert_to_tensor(images),
+            backend.ops.convert_to_tensor(5, dtype="int32"),
+            backend.ops.convert_to_tensor(4, dtype="int32"),
+        )
+        if data_format == "channels_last":
+            expected = images[..., 5:13, 4:10, :]
+        else:
+            expected = images[..., 5:13, 4:10]
+        self.assertAllClose(output, expected)
+
+    def test_offsets_stay_in_bounds(self):
+        layer = layers.RandomCrop(8, 8)
+        # The draw is rounded up to `maxval` in a low precision `floatx`.
+        with mock.patch.object(
+            backend.random,
+            "uniform",
+            return_value=backend.ops.convert_to_tensor(9.0),
+        ):
+            offsets = layer.get_random_transformation(np.zeros((16, 16, 3)))
+        self.assertAllEqual(offsets, [8, 8])
 
     def test_predicting_with_longer_height(self):
         if config.image_data_format() == "channels_last":

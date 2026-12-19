@@ -119,14 +119,25 @@ class RandomCrop(BaseImagePreprocessingLayer):
                 ),
                 "int32",
             )
+            # A low precision `floatx` can round the draw up to `maxval`.
+            h_start = self.backend.ops.numpy.minimum(
+                h_start, input_height - self.height
+            )
+            w_start = self.backend.ops.numpy.minimum(
+                w_start, input_width - self.width
+            )
         else:
-            crop_height = int(float(input_width * self.height) / self.width)
-            crop_height = max(min(input_height, crop_height), 1)
-            crop_width = int(float(input_height * self.width) / self.height)
-            crop_width = max(min(input_width, crop_width), 1)
-            h_start = int(float(input_height - crop_height) / 2)
-            w_start = int(float(input_width - crop_width) / 2)
+            h_start, w_start = self._center_offsets(input_height, input_width)
 
+        return h_start, w_start
+
+    def _center_offsets(self, input_height, input_width):
+        crop_height = int(float(input_width * self.height) / self.width)
+        crop_height = max(min(input_height, crop_height), 1)
+        crop_width = int(float(input_height * self.width) / self.height)
+        crop_width = max(min(input_width, crop_width), 1)
+        h_start = int(float(input_height - crop_height) / 2)
+        w_start = int(float(input_width - crop_width) / 2)
         return h_start, w_start
 
     def transform_images(self, images, transformation, training=True):
@@ -144,48 +155,31 @@ class RandomCrop(BaseImagePreprocessingLayer):
         crop_box_hstart, crop_box_wstart = transformation
         crop_height = self.height
         crop_width = self.width
-
-        if self.data_format == "channels_last":
-            if len(images.shape) == 4:
-                images = images[
-                    :,
-                    crop_box_hstart : crop_box_hstart + crop_height,
-                    crop_box_wstart : crop_box_wstart + crop_width,
-                    :,
-                ]
-            else:
-                images = images[
-                    crop_box_hstart : crop_box_hstart + crop_height,
-                    crop_box_wstart : crop_box_wstart + crop_width,
-                    :,
-                ]
-        else:
-            if len(images.shape) == 4:
-                images = images[
-                    :,
-                    :,
-                    crop_box_hstart : crop_box_hstart + crop_height,
-                    crop_box_wstart : crop_box_wstart + crop_width,
-                ]
-            else:
-                images = images[
-                    :,
-                    crop_box_hstart : crop_box_hstart + crop_height,
-                    crop_box_wstart : crop_box_wstart + crop_width,
-                ]
-
-        shape = self.backend.ops.shape(images)
-        new_height = shape[self.height_axis]
-        new_width = shape[self.width_axis]
-        if (
-            not isinstance(new_height, int)
-            or not isinstance(new_width, int)
-            or new_height != self.height
-            or new_width != self.width
+        input_height = images.shape[self.height_axis]
+        input_width = images.shape[self.width_axis]
+        if not isinstance(crop_box_hstart, int) and (
+            input_height <= self.height or input_width <= self.width
         ):
-            # Resize images if size mismatch or
-            # if size mismatch cannot be determined
-            # (in the case of a TF dynamic shape).
+            # The offsets of a crop that does not fit are static. They are
+            # tensors if a `tf.function` returned them, so compute them again.
+            crop_box_hstart, crop_box_wstart = self._center_offsets(
+                input_height, input_width
+            )
+        if isinstance(crop_box_hstart, int):
+            crop_height = min(crop_height, input_height - crop_box_hstart)
+            crop_width = min(crop_width, input_width - crop_box_wstart)
+
+        # Random offsets are tensors, which not every backend takes as slice
+        # bounds, so crop with `ops.slice`.
+        start_indices = [0] * len(images.shape)
+        start_indices[self.height_axis] = crop_box_hstart
+        start_indices[self.width_axis] = crop_box_wstart
+        shape = list(self.backend.ops.shape(images))
+        shape[self.height_axis] = crop_height
+        shape[self.width_axis] = crop_width
+        images = self.backend.ops.slice(images, start_indices, shape)
+
+        if crop_height != self.height or crop_width != self.width:
             images = self.backend.ops.image.resize(
                 images,
                 size=(self.height, self.width),
